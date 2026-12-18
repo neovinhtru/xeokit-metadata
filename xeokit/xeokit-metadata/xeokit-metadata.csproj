@@ -11,6 +11,18 @@
         <PackageProjectUrl>https://github.com/bimspot/xeokit-metadata</PackageProjectUrl>
         <PackageLicenseUrl>https://github.com/bimspot/xeokit-metadata/LICENSE</PackageLicenseUrl>
         <RepositoryUrl>https://github.com/bimspot/xeokit-metadata</RepositoryUrl>
+        <!-- Fast engine reads the memory-mapped IFC through pointers -->
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <!-- Parsing allocates on every core: server GC (one heap per core) is ~2x
+             faster than workstation GC here. Short-lived process, so no background GC. -->
+        <ServerGarbageCollection>true</ServerGarbageCollection>
+        <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+        <TieredPGO>true</TieredPGO>
+    </PropertyGroup>
+
+    <!-- Precompile when publishing for a runtime (e.g. -r linux-x64): removes JIT warm-up -->
+    <PropertyGroup Condition=" '$(RuntimeIdentifier)' != '' ">
+        <PublishReadyToRun>true</PublishReadyToRun>
     </PropertyGroup>
 
     <PropertyGroup Condition=" '$(Configuration)' == 'Release' ">

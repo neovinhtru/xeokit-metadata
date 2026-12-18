@@ -7,10 +7,8 @@ RuntimeIdentifiers=(
   linux-arm64
   win-x64
   win-x86
-  win-arm
   win-arm64
-  osx-x64
-  osx.11.0-arm64)
+  osx-x64)
 
 printf "Publishing Framework-dependent executable.\n\n"
 

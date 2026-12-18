@@ -15,6 +15,14 @@ namespace XeokitMetadata {
     public string Error { get; set; }
     public TimeSpan Duration { get; set; }
     public long MemoryUsedMb { get; set; }
+    public ConversionEngine Engine { get; set; }
+  }
+
+  public enum ConversionEngine {
+    /// <summary>Fast engine, xbim as fallback.</summary>
+    Auto,
+    Fast,
+    Xbim
   }
 
   /// <summary>
@@ -25,18 +33,34 @@ namespace XeokitMetadata {
   public class ConversionService {
     private readonly int _maxConcurrent;
     private readonly bool _useStreaming;
+    private readonly ConversionEngine _engine;
+    private readonly int _threadsPerConversion;
 
     /// <param name="maxConcurrent">
-    ///   Maximum number of files to convert simultaneously.
-    ///   Rule of thumb: floor(Available RAM in GB / 2) since each conversion
-    ///   uses ~1.5-2 GB for large IFC files.
+    ///   Maximum number of files to convert simultaneously (batch mode).
     /// </param>
     /// <param name="useStreaming">
-    ///   If true, uses streaming JSON serializer (lower RAM, recommended).
+    ///   xbim engine only: if true, uses the streaming JSON serializer.
     /// </param>
-    public ConversionService(int maxConcurrent = 2, bool useStreaming = true) {
+    /// <param name="engine">
+    ///   Auto (default): fast engine, falls back to xbim if the file is not
+    ///   supported by it. Fast / Xbim: force one engine.
+    /// </param>
+    /// <param name="threads">
+    ///   Worker threads per conversion for the fast engine; &lt;= 0 splits the
+    ///   CPU cores between the concurrent conversions.
+    /// </param>
+    public ConversionService(
+      int maxConcurrent = 2,
+      bool useStreaming = true,
+      ConversionEngine engine = ConversionEngine.Auto,
+      int threads = 0) {
       _maxConcurrent = Math.Max(1, maxConcurrent);
       _useStreaming = useStreaming;
+      _engine = engine;
+      _threadsPerConversion = threads > 0
+        ? threads
+        : Math.Max(1, Environment.ProcessorCount / _maxConcurrent);
     }
 
     /// <summary>
@@ -44,7 +68,6 @@ namespace XeokitMetadata {
     /// </summary>
     public ConversionResult ConvertSingle(string ifcPath, string jsonPath) {
       var stopwatch = Stopwatch.StartNew();
-      var process = Process.GetCurrentProcess();
 
       try {
         if (!File.Exists(ifcPath)) {
@@ -62,27 +85,36 @@ namespace XeokitMetadata {
           Directory.CreateDirectory(outputDir);
         }
 
-        var metaModel = MetaModel.fromIfc(ifcPath);
+        var engineUsed = ConversionEngine.Fast;
+        var converted = false;
 
-        if (_useStreaming) {
-          metaModel.toJsonStreaming(jsonPath);
-        } else {
-          metaModel.toJson(jsonPath);
+        if (_engine != ConversionEngine.Xbim) {
+          try {
+            FastIfcConverter.Convert(ifcPath, jsonPath, _threadsPerConversion);
+            converted = true;
+          } catch (Exception ex) when (_engine == ConversionEngine.Auto) {
+            Console.WriteLine(
+              $"Fast engine could not convert {Path.GetFileName(ifcPath)} " +
+              $"({ex.GetType().Name}: {ex.Message}); falling back to xbim.");
+          }
         }
 
-        // Force GC after each conversion to reclaim xbim memory promptly
-        metaModel = default;
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
+        if (!converted) {
+          engineUsed = ConversionEngine.Xbim;
+          ConvertWithXbim(ifcPath, jsonPath);
+        }
 
         stopwatch.Stop();
+        using var process = Process.GetCurrentProcess();
 
         return new ConversionResult {
           InputPath = ifcPath,
           OutputPath = jsonPath,
           Success = true,
           Duration = stopwatch.Elapsed,
-          MemoryUsedMb = process.WorkingSet64 / (1024 * 1024)
+          // PeakWorkingSet64 is 0 on macOS; fall back to the current working set there.
+          MemoryUsedMb = Math.Max(process.PeakWorkingSet64, process.WorkingSet64) / (1024 * 1024),
+          Engine = engineUsed
         };
       } catch (Exception ex) {
         stopwatch.Stop();
@@ -94,6 +126,21 @@ namespace XeokitMetadata {
           Duration = stopwatch.Elapsed
         };
       }
+    }
+
+    private void ConvertWithXbim(string ifcPath, string jsonPath) {
+      var metaModel = MetaModel.fromIfc(ifcPath);
+
+      if (_useStreaming) {
+        metaModel.toJsonStreaming(jsonPath);
+      } else {
+        metaModel.toJson(jsonPath);
+      }
+
+      // Reclaim xbim memory promptly (matters in batch mode).
+      metaModel = default;
+      GC.Collect();
+      GC.WaitForPendingFinalizers();
     }
 
     /// <summary>
@@ -137,7 +184,7 @@ namespace XeokitMetadata {
           if (result.Success) {
             Console.WriteLine(
               $"  ✓ Done: {Path.GetFileName(ifcPath)} " +
-              $"({result.Duration.TotalSeconds:F1}s, " +
+              $"({result.Duration.TotalSeconds:F1}s, {result.Engine}, " +
               $"{result.MemoryUsedMb} MB)");
           } else {
             Console.WriteLine(

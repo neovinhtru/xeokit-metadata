@@ -127,6 +127,10 @@ namespace XeokitMetadata {
     /// <returns>Returns the complete MetaModel of the IFC.</returns>
     public static MetaModel fromIfc(string ifcPath) {
       using (var model = IfcStore.Open(ifcPath)) {
+        // Without the inverse cache every IsDefinedBy / IsDecomposedBy /
+        // ContainsElements call scans all relationship instances (O(N^2)):
+        // a 450 MB file took well over 15 minutes instead of ~1.
+        using var inverseCache = model.BeginInverseCaching();
         var project = model.Instances.FirstOrDefault<IIfcProject>();
         var header = model.Header;
         
@@ -189,7 +193,6 @@ namespace XeokitMetadata {
 
               var mo = CreateMetaObject(spatialBuiltElement, propertySets, parentId);
               metaObjects.Add(mo);
-              extractRelatedObjects(spatialBuiltElement, ref metaObjects, mo.id);
             }
             break;
           }
@@ -228,7 +231,6 @@ namespace XeokitMetadata {
 
               var mo = CreateMetaObject(buildingElement, propertySets, parentId);
               metaObjects.Add(mo);
-              extractRelatedObjects(buildingElement, ref metaObjects, mo.id);
             }
             break;
           }
@@ -238,6 +240,9 @@ namespace XeokitMetadata {
         {
           metaObjects.Add(parentObject);
         }
+        // Children of the object itself. For building elements this is the
+        // only place they are added (they used to be added here AND inside the
+        // switch, which wrote every decomposed part twice).
         extractRelatedObjects(objectDefinition, ref metaObjects, parentObject.id);
         return metaObjects;
     }
