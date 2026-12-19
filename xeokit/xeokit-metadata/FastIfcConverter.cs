@@ -25,6 +25,63 @@ namespace XeokitMetadata {
   }
 
   /// <summary>
+  ///   Thrown when the IFC file itself is damaged (truncated, zero-filled
+  ///   tail from an interrupted copy/download). No engine can convert it, so
+  ///   the caller must not fall back to xbim (which can spin for a very long
+  ///   time on such input).
+  /// </summary>
+  public sealed class IfcFileCorruptException : Exception {
+    public IfcFileCorruptException(string message) : base(message) { }
+  }
+
+  /// <summary>Cheap integrity check of a STEP file, reading only its tail.</summary>
+  public static class IfcFileIntegrity {
+    private const string Terminator = "END-ISO-10303-21;";
+
+    /// <exception cref="IfcFileCorruptException">The file is truncated or zero-filled.</exception>
+    public static void Check(string ifcPath) {
+      using var fs = new FileStream(ifcPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+        bufferSize: 1, FileOptions.RandomAccess);
+      var length = fs.Length;
+      if (length == 0) throw new IfcFileCorruptException("The IFC file is empty.");
+
+      const int block = 1 << 20;
+      var buf = new byte[block];
+
+      // Find the last non-zero byte. NUL never occurs in valid STEP text: a
+      // zero-filled tail means the file was preallocated and never fully
+      // written (interrupted copy, download or sync).
+      var dataEnd = length;
+      while (dataEnd > 0) {
+        var n = (int)Math.Min(block, dataEnd);
+        fs.Position = dataEnd - n;
+        fs.ReadExactly(buf, 0, n);
+        var i = buf.AsSpan(0, n).LastIndexOfAnyExcept((byte)0);
+        if (i >= 0) { dataEnd = dataEnd - n + i + 1; break; }
+        dataEnd -= n;
+      }
+      if (dataEnd < length) {
+        throw new IfcFileCorruptException(
+          $"The IFC file is incomplete: {length - dataEnd:N0} bytes " +
+          $"({(length - dataEnd) / (1024.0 * 1024.0):F1} MB, from offset {dataEnd:N0} to the end) " +
+          "are zero-filled, typically left by an interrupted copy or download. " +
+          "Copy or export the file again.");
+      }
+
+      // A complete STEP file ends with END-ISO-10303-21; (trailing whitespace allowed).
+      var tail = (int)Math.Min(4096, length);
+      fs.Position = length - tail;
+      fs.ReadExactly(buf, 0, tail);
+      var span = buf.AsSpan(0, tail).TrimEnd(" \t\r\n\u001a"u8);
+      if (!span.EndsWith(Encoding.ASCII.GetBytes(Terminator))) {
+        throw new IfcFileCorruptException(
+          $"The IFC file is truncated: it does not end with '{Terminator}'. " +
+          "Copy or export the file again.");
+      }
+    }
+  }
+
+  /// <summary>
   ///   High-throughput IFC (STEP Part 21) to xeokit metadata JSON converter.
   ///
   ///   Produces the same JSON as <see cref="MetaModel"/> + xbim, but instead
@@ -406,8 +463,16 @@ namespace XeokitMetadata {
 
       public void Comma() => Expect((byte)',');
 
-      public FastEngineNotSupportedException Malformed(string what) =>
-        new($"Malformed STEP data ({what}).");
+      public FastEngineNotSupportedException Malformed(string what) {
+        // Show the bytes at the failure so a bad file can be located.
+        var len = (int)Math.Max(0, Math.Min(60, End - P));
+        var ctx = new StringBuilder(len);
+        for (var i = 0; i < len; i++) {
+          var b = P[i];
+          ctx.Append(b == '\r' ? "\\r" : b == '\n' ? "\\n" : b >= 0x20 && b < 0x7f ? ((char)b).ToString() : "?");
+        }
+        return new($"Malformed STEP data ({what}) at: \"{ctx}\"");
+      }
 
       /// <summary>Reads [A-Za-z0-9_-] (keywords, type names).</summary>
       public ReadOnlySpan<byte> Keyword() {

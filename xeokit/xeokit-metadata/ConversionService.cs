@@ -85,6 +85,24 @@ namespace XeokitMetadata {
           Directory.CreateDirectory(outputDir);
         }
 
+        // Validate first. A damaged file (zero-filled tail, truncated) fails
+        // here in a few ms for every engine, instead of xbim spinning on it
+        // for many minutes. The output is then the JSON literal null, so
+        // callers always get a file; the result still reports the failure.
+        try {
+          IfcFileIntegrity.Check(ifcPath);
+        } catch (IfcFileCorruptException ex) {
+          File.WriteAllText(jsonPath, "null");
+          stopwatch.Stop();
+          return new ConversionResult {
+            InputPath = ifcPath,
+            OutputPath = jsonPath,
+            Success = false,
+            Error = ex.Message,
+            Duration = stopwatch.Elapsed
+          };
+        }
+
         var engineUsed = ConversionEngine.Fast;
         var converted = false;
 
@@ -92,7 +110,9 @@ namespace XeokitMetadata {
           try {
             FastIfcConverter.Convert(ifcPath, jsonPath, _threadsPerConversion);
             converted = true;
-          } catch (Exception ex) when (_engine == ConversionEngine.Auto) {
+          } catch (Exception raw) when (_engine == ConversionEngine.Auto
+                                        && Unwrap(raw) is not IfcFileCorruptException) {
+            var ex = Unwrap(raw);
             Console.WriteLine(
               $"Fast engine could not convert {Path.GetFileName(ifcPath)} " +
               $"({ex.GetType().Name}: {ex.Message}); falling back to xbim.");
@@ -122,10 +142,21 @@ namespace XeokitMetadata {
           InputPath = ifcPath,
           OutputPath = jsonPath,
           Success = false,
-          Error = ex.Message,
+          Error = Unwrap(ex).Message,
           Duration = stopwatch.Elapsed
         };
       }
+    }
+
+    /// <summary>
+    ///   Parallel loops wrap failures in AggregateException ("One or more
+    ///   errors occurred"): report the actual cause.
+    /// </summary>
+    private static Exception Unwrap(Exception ex) {
+      while (ex is AggregateException ae && ae.InnerExceptions.Count == 1) {
+        ex = ae.InnerExceptions[0];
+      }
+      return ex;
     }
 
     private void ConvertWithXbim(string ifcPath, string jsonPath) {
